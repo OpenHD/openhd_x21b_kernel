@@ -25,9 +25,27 @@ int main(void){
  regs[0x5002]=0xa5dc;
  assert(!x21_isp_apply(&ops,X21_AE_AUTO,1) && writes==unchanged && regs[0x5002]==0xa5dc);
  regs[0x5100]=0x115f;assert(!x21_isp_apply(&ops,X21_WB_K,4500));
- assert(regs[0x510a]==4500 && (regs[0x5100]&15)==7);
- assert((regs[0x5100]&0xffc0)==(0x115f&0xffc0));
- assert(!x21_isp_apply(&ops,X21_WB_AUTO,1) && (regs[0x5100]&15)==15);
+ assert(regs[0x510a] == 4500 && regs[0x5100] == 0x1177);
+ regs[0x004e] = 443;
+ regs[0x5116] = 0x0a00;
+ assert(!x21_isp_apply(&ops, X21_WB_AUTO, 1));
+ assert(regs[0x5100] == 0x115f && regs[0x5116] == 0x0333);
+ unchanged = writes;
+ assert(!x21_isp_apply(&ops, X21_WB_AUTO, 1) && writes == unchanged);
+ regs[0x5116] = 0x0280;
+ assert(!x21_isp_apply(&ops, X21_WB_AUTO, 1));
+ assert(regs[0x5116] == 0x0280 && writes == unchanged);
+ regs[0x5116] = 0xff00;
+ assert(!x21_isp_apply(&ops, X21_WB_AUTO, 1));
+ assert(regs[0x5116] == 0xff00 && writes == unchanged);
+ regs[0x5100] = 0x1177;
+ regs[0x5116] = 0x0a00;
+ fail_once_reg = 0x5100;
+ assert(x21_isp_apply(&ops, X21_WB_AUTO, 1) == -EIO);
+ assert(regs[0x5100] == 0x1177 && regs[0x5116] == 0x0a00);
+ regs[0x004e] = 426;
+ assert(!x21_isp_apply(&ops, X21_WB_AUTO, 1));
+ assert(regs[0x5100] == 0x117f && regs[0x5116] == 0x0a00);
  assert(!x21_isp_apply(&ops,X21_BRIGHTNESS,-4096) && regs[0x7000]==0xf000);
  assert(!x21_isp_apply(&ops,X21_CONTRAST,4096) && regs[0x7002]==4096);
  assert(!x21_isp_apply(&ops,X21_SATURATION,2048) && regs[0x7006]==2048);
@@ -69,19 +87,40 @@ int main(void){
   assert(x21_native_120_ae_supported(&ops) == 0);
 
   regs[X21_AP1302_EHDR_CTRL] = 0x119;
+  regs[X21_AP1302_AE_MAX_SENSOR_GAIN] = 0xffff;
   fail_once_reg = X21_AP1302_EHDR_CTRL;
   assert(x21_ae_scene_apply(&ops, &state, 0, 120, 1) == -EIO);
   assert(!state.fixed_rate && regs[X21_AP1302_EHDR_CTRL] == 0x119);
   assert(regs[0x2026] == 32910 && regs[0x202a] == 8333 && regs[0x5440] == 0x3c08);
+
+  fail_once_reg = X21_AP1302_AE_MAX_SENSOR_GAIN;
+  assert(x21_ae_scene_apply(&ops, &state, 0, 120, 1) == -EIO);
+  assert(!state.fixed_rate && regs[X21_AP1302_EHDR_CTRL] == 0x119);
+  assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0xffff);
+  assert(regs[0x2026] == 32910 && regs[0x202a] == 8333 && regs[0x5440] == 0x3c08);
   assert(!x21_ae_scene_apply(&ops, &state, 0, 120, 1));
   assert(state.fixed_rate && regs[X21_AP1302_EHDR_CTRL] == 0x109);
-  assert(regs[0x2026] == 4000 && regs[0x202a] == 4000 && regs[0x5440] == 0x3c20);
+  assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0x2000);
+  assert(regs[0x2026] == 6000 && regs[0x202a] == 6000 && regs[0x5440] == 0x3c20);
   assert(regs[0x5002] == 0xa5dc && regs[0x2014] == 2);
   assert(!x21_ae_scene_apply(&ops, &state, 11, 120, 1));
   assert(regs[0x2026] == 2000 && regs[0x202a] == 2000);
+  assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0x2000);
+
+  fail_once_reg = X21_AP1302_AE_MAX_SENSOR_GAIN;
+  assert(x21_ae_scene_apply(&ops, &state, 0, 60, 0) == -EIO);
+  assert(state.fixed_rate && regs[X21_AP1302_EHDR_CTRL] == 0x109);
+  assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0x2000);
   assert(!x21_ae_scene_apply(&ops, &state, 0, 60, 0));
   assert(!state.fixed_rate && regs[X21_AP1302_EHDR_CTRL] == 0x119);
+  assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0xffff);
   assert(regs[0x2026] == 32910 && regs[0x202a] == 8333 && regs[0x5440] == 0x3c08);
+
+  regs[X21_AP1302_AE_MAX_SENSOR_GAIN] = 0x0600;
+  assert(!x21_ae_scene_apply(&ops, &state, 0, 120, 1));
+  assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0x0600);
+  assert(!x21_ae_scene_apply(&ops, &state, 0, 60, 0));
+  assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0x0600);
  }
  fail=1;assert(x21_isp_apply(&ops,X21_AE_AUTO,1)==-EIO);
  puts("ISP units, AE/AWB bit preservation, ranges and I2C fault checks passed");return 0;

@@ -9,6 +9,46 @@ enum x21_isp_control { X21_EXPOSURE_US, X21_GAIN, X21_WB_AUTO, X21_WB_K,
  X21_BRIGHTNESS, X21_CONTRAST, X21_SATURATION, X21_GAMMA, X21_AE_AUTO,
  X21_AE_SCENE, X21_AE_BIAS,
  X21_ISP_COUNT };
+
+#define X21_AP1302_AWB_CTRL 0x5100
+#define X21_AP1302_AWB_SPEED 0x5116
+#define X21_AP1302_AWB_IMM 0x0020
+#define X21_AP1302_AWB_SPEED_LIMIT 0x0333
+
+static int x21_isp_auto_wb(const struct x21_timing_ops *ops, unsigned int ctrl)
+{
+ unsigned int release, speed, desired;
+ int ret, speed_changed;
+
+ ret = ops->read(ops->context, 0x004e, &release);
+ if (ret) return ret;
+ desired = (ctrl & ~0x000fU) | 15;
+ if (release != 443)
+  return ops->write(ops->context, X21_AP1302_AWB_CTRL,
+                    desired | X21_AP1302_AWB_IMM);
+
+ /* AR0822 release 443 hunts in continuous immediate convergence.
+  * Keep native Auto and the bootdata's initial convergence behavior. */
+ desired &= ~X21_AP1302_AWB_IMM;
+ ret = ops->read(ops->context, X21_AP1302_AWB_SPEED, &speed);
+ if (ret) return ret;
+ /* AWB_SPEED is signed Q12. Limit only faster positive rates. */
+ speed_changed = !(speed & 0x8000) && speed > X21_AP1302_AWB_SPEED_LIMIT;
+ if (speed_changed) {
+  ret = ops->write(ops->context, X21_AP1302_AWB_SPEED,
+                   X21_AP1302_AWB_SPEED_LIMIT);
+  if (ret) goto restore_speed;
+ }
+ if (ctrl == desired) return 0;
+ ret = ops->write(ops->context, X21_AP1302_AWB_CTRL, desired);
+ if (!ret) return 0;
+ ops->write(ops->context, X21_AP1302_AWB_CTRL, ctrl);
+
+restore_speed:
+ if (speed_changed) ops->write(ops->context, X21_AP1302_AWB_SPEED, speed);
+ return ret;
+}
+
 static int x21_isp_apply(const struct x21_timing_ops *ops, unsigned int id, int v)
 {
  unsigned int value; int ret;
@@ -44,11 +84,12 @@ static int x21_isp_apply(const struct x21_timing_ops *ops, unsigned int id, int 
    ret = ops->write(ops->context, 0x510a, v);
    if (ret) return ret;
   } else if (v != 0 && v != 1) return -ERANGE;
-  ret = ops->read(ops->context, 0x5100, &value);
+  ret = ops->read(ops->context, X21_AP1302_AWB_CTRL, &value);
   if (ret) return ret;
-  /* Mode 7 = manual; mode 15 = auto. Retain all unrelated AWB options. */
-  value = (value & 0xfff0) | ((id == X21_WB_AUTO && v) ? 15 : 7) | 0x20;
-  return ops->write(ops->context, 0x5100, value);
+  if (id == X21_WB_AUTO && v) return x21_isp_auto_wb(ops, value);
+  /* Mode 7 applies the manual temperature immediately. */
+  value = (value & ~0x000fU) | 7 | X21_AP1302_AWB_IMM;
+  return ops->write(ops->context, X21_AP1302_AWB_CTRL, value);
  case X21_BRIGHTNESS:
   if (v < -4096 || v > 4096) return -ERANGE;
   return ops->write(ops->context, 0x7000, v & 0xffff);
@@ -65,7 +106,9 @@ static int x21_isp_apply(const struct x21_timing_ops *ops, unsigned int id, int 
 
 #define X21_AP1302_ATOMIC 0x1184
 #define X21_AP1302_PREVIEW_MODE 0x2014
+#define X21_AP1302_AE_MAX_SENSOR_GAIN 0x5032
 #define X21_AP1302_EHDR_CTRL 0x71ea
+#define X21_NATIVE_120_MAX_SENSOR_GAIN (32U << 8) /* Q8.8 */
 
 /* The released ARDUCAM_OPENHD bootdata supports linear readout in the
  * existing binned preview mode when eHDR is limited to one exposure. */
@@ -88,6 +131,7 @@ static int x21_native_120_ae_supported(const struct x21_timing_ops *ops)
 struct x21_ae_scene_state {
  unsigned int baseline[6];
  unsigned int baseline_ehdr;
+ unsigned int baseline_max_sensor_gain;
  int valid;
  int fixed_rate;
 };
@@ -98,8 +142,9 @@ static int x21_ae_scene_apply(const struct x21_timing_ops *ops,
 {
  static const unsigned short regs[] = {
   0x5454, 0x2024, 0x2026, 0x2028, 0x202a, 0x5440, X21_AP1302_EHDR_CTRL,
+  X21_AP1302_AE_MAX_SENSOR_GAIN,
  };
- unsigned int old[7], desired[7], i, j, cap, limit, mode, count = 6;
+ unsigned int old[8], desired[8], i, j, cap, limit, mode, count = 6;
  int update_format = fixed_rate != state->fixed_rate;
  int ret;
  /* Standard V4L2 scenes NONE=0, BACKLIGHT=1, SPORTS=11. OpenHD's Fly
@@ -108,7 +153,7 @@ static int x21_ae_scene_apply(const struct x21_timing_ops *ops,
      (fixed_rate && fps != 120))
   return -ERANGE;
  if (update_format)
-  count++;
+  count = sizeof(regs) / sizeof(regs[0]);
  for (i = 0; i < count; i++) {
   ret = ops->read(ops->context, regs[i], &old[i]);
   if (ret) return ret;
@@ -121,6 +166,9 @@ static int x21_ae_scene_apply(const struct x21_timing_ops *ops,
   desired[5] = (old[5] & ~0x18U) | (desired[5] & 0x18U);
  if (scene || fixed_rate) {
   limit = scene == 11 ? 2000 : 4000;
+  /* Normal 120 fps leaves over 2 ms of each 8.33 ms frame outside exposure. */
+  if (fixed_rate && !scene)
+   limit = 6000;
   cap = 1000000U / fps;
   if (cap > limit) cap = limit;
   desired[1] = desired[3] = 0;
@@ -136,6 +184,12 @@ static int x21_ae_scene_apply(const struct x21_timing_ops *ops,
   if (ret) return ret;
   /* EHDR_CTRL encodes the minimum in bits 2:0 and maximum in bits 5:3. */
   desired[6] = fixed_rate ? (old[6] & ~0x3fU) | 9 : state->baseline_ehdr;
+  desired[7] = state->baseline_max_sensor_gain;
+  if (fixed_rate) {
+   desired[7] = old[7];
+   if (desired[7] > X21_NATIVE_120_MAX_SENSOR_GAIN)
+    desired[7] = X21_NATIVE_120_MAX_SENSOR_GAIN;
+  }
   ret = ops->write(ops->context, X21_AP1302_ATOMIC, 1); /* Record writes. */
   if (ret) {
    ops->write(ops->context, X21_AP1302_ATOMIC, 11);
@@ -160,8 +214,10 @@ static int x21_ae_scene_apply(const struct x21_timing_ops *ops,
    ops->write(ops->context, X21_AP1302_ATOMIC, 1);
    goto rollback;
   }
-  if (fixed_rate)
+  if (fixed_rate) {
    state->baseline_ehdr = old[6];
+   state->baseline_max_sensor_gain = old[7];
+  }
  }
  if (!state->valid)
   for (i = 0; i < 6; i++)
