@@ -641,8 +641,7 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
      return -1;
  }
  static struct v4l2_ctrl *get_control(struct pivariety *pivariety, u32 id);
- static int pivariety_x21_ae_scene(struct pivariety *pivariety, int scene,
-                                  unsigned int fps, bool automatic)
+ static int pivariety_x21_fixed_ae(struct pivariety *pivariety, unsigned int fps)
  {
      const struct x21_timing_ops ops = {
          .context = pivariety, .read = pivariety_isp_read,
@@ -651,17 +650,25 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
      const struct arducam_resolution *resolution =
          &pivariety->supported_formats[pivariety->current_format_idx]
               .resolution_set[pivariety->current_resolution_idx];
-     int fixed_rate = 0;
-
-     if (automatic && x21_linear_720p120 && pivariety->lanes == 4 &&
+     if (x21_linear_720p120 && pivariety->lanes == 4 &&
          pivariety->x21_arducam_openhd && fps == 120 &&
          resolution->width == 1280 && resolution->height == 720 &&
-         (!pivariety->x21_hdr || !pivariety->x21_hdr->val)) {
-         fixed_rate = pivariety->x21_ae_scene.fixed_rate ? 1 :
-                      x21_native_120_ae_supported(&ops);
-         if (fixed_rate < 0)
-             return fixed_rate;
-     }
+         (!pivariety->x21_hdr || !pivariety->x21_hdr->val))
+         return pivariety->x21_ae_scene.fixed_rate ? 1 :
+                x21_native_120_ae_supported(&ops);
+     return 0;
+ }
+ static int pivariety_x21_ae_scene(struct pivariety *pivariety, int scene,
+                                  unsigned int fps, bool automatic)
+ {
+     const struct x21_timing_ops ops = {
+         .context = pivariety, .read = pivariety_isp_read,
+         .write = pivariety_isp_write, .delay = pivariety_fw_delay,
+     };
+     int fixed_rate = automatic ? pivariety_x21_fixed_ae(pivariety, fps) : 0;
+
+     if (fixed_rate < 0)
+         return fixed_rate;
      return x21_ae_scene_apply(&ops, &pivariety->x21_ae_scene, scene, fps,
                                fixed_rate);
  }
@@ -707,19 +714,30 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
      if (index == X21_GAIN)
          return x21_sensor_manual_gain(&ops, value);
      if (index == X21_AE_AUTO) {
-         int ret = x21_isp_apply(&ops, index, value == V4L2_EXPOSURE_AUTO);
-         if (ret) return ret;
+         int ret;
          if (value == V4L2_EXPOSURE_AUTO) {
              struct v4l2_ctrl *rate = get_control(pivariety, V4L2_CID_ARDUCAM_FRAME_RATE);
-             /* Native AE manages sensor blanking at the requested rate. Do
-              * not let the manual delayed table turn it back off. */
+             int fixed_rate;
+
+             if (!rate) return -EINVAL;
+             fixed_rate = pivariety_x21_fixed_ae(pivariety, rate->val);
+             if (fixed_rate < 0) return fixed_rate;
+             if (!fixed_rate) {
+                 ret = x21_isp_apply(&ops, index, 1);
+                 if (ret) return ret;
+                 ret = pivariety_x21_auto_fps(pivariety, rate->val);
+                 if (ret) return ret;
+             }
+             ret = pivariety_x21_apply_iq(pivariety, X21_AE_SCENE,
+                         pivariety->x21_iq[X21_AE_SCENE]->val);
+             if (ret) return ret;
+             /* Native AE now owns sensor blanking at the selected rate. */
              cancel_delayed_work(&pivariety->x21_timing_work);
              pivariety->x21_fast_timing_active = false;
-             ret = rate ? pivariety_x21_auto_fps(pivariety, rate->val) : -EINVAL;
-             if (ret) return ret;
-             return pivariety_x21_apply_iq(pivariety, X21_AE_SCENE,
-                         pivariety->x21_iq[X21_AE_SCENE]->val);
+             return 0;
          }
+         ret = x21_isp_apply(&ops, index, 0);
+         if (ret) return ret;
          if (value == V4L2_EXPOSURE_MANUAL) {
              if (pivariety->x21_ae_scene.fixed_rate) {
                  ret = pivariety_x21_ae_scene(pivariety, V4L2_SCENE_MODE_NONE,
@@ -920,12 +938,15 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
      }
      if (pivariety->x21_arducam_openhd &&
          pivariety->x21_iq[X21_AE_AUTO]->val == V4L2_EXPOSURE_AUTO) {
-         int ret;
+         int fixed_rate = pivariety->streaming ? pivariety_x21_fixed_ae(pivariety, fps) : 0;
 
+         if (fixed_rate < 0) return fixed_rate;
          cancel_delayed_work(&pivariety->x21_timing_work);
-         ret = pivariety_x21_auto_fps(pivariety, fps);
-         if (ret || !pivariety->streaming)
-             return ret;
+         if (!fixed_rate) {
+             int ret = pivariety_x21_auto_fps(pivariety, fps);
+             if (ret || !pivariety->streaming)
+                 return ret;
+         }
          return pivariety_x21_ae_scene(pivariety,
                      pivariety->x21_iq[X21_AE_SCENE]->val, fps, true);
      }
@@ -1556,8 +1577,13 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
      cancel_delayed_work_sync(&pivariety->x21_timing_work);
      mutex_lock(&pivariety->mutex);
      pivariety->x21_fast_timing_active = false;
-     if (pivariety->streaming)
+     if (pivariety->streaming) {
+         if (pivariety->x21_ae_scene.fixed_rate &&
+             pivariety_x21_ae_scene(pivariety, V4L2_SCENE_MODE_NONE,
+                                    120, false))
+             dev_warn(dev, "Failed to restore the AP1302 AE limits\n");
          pivariety_stop_streaming(pivariety);
+     }
      mutex_unlock(&pivariety->mutex);
  
      return 0;
@@ -1573,14 +1599,40 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
  
      mutex_lock(&pivariety->mutex);
      if (pivariety->streaming) {
+         if (pivariety->x21_arducam_openhd) {
+             /* Stream-on reloads the ISP, so discard the old AE baseline.
+              * Defer the live scene transaction until cached IQ is replayed. */
+             pivariety->x21_ae_scene.valid = 0;
+             pivariety->x21_ae_scene.fixed_rate = 0;
+             pivariety->streaming = false;
+         }
          ret = pivariety_start_streaming(pivariety);
          if (ret)
              goto error;
+         if (pivariety->x21_arducam_openhd) {
+             ret = pivariety_x21_restore_geometry(pivariety);
+             if (ret)
+                 goto error;
+             ret = wait_for_free(pivariety, 5);
+             if (ret)
+                 goto error;
+         }
          rate = get_control(pivariety, V4L2_CID_ARDUCAM_FRAME_RATE);
          if (rate && pivariety->arducam_isp) {
              ret = pivariety_arducam_isp_set_fps(pivariety, rate->val);
              if (ret)
                  goto error;
+         }
+         if (pivariety->x21_arducam_openhd) {
+             pivariety->streaming = true;
+             ret = pivariety_x21_restore_iq(pivariety);
+             if (ret)
+                 goto error;
+             if (rate && ((x21_linear_720p120 && rate->val == 120 &&
+                           pivariety->x21_iq[X21_AE_AUTO]->val != V4L2_EXPOSURE_AUTO) ||
+                          (pivariety->x21_hdr && pivariety->x21_hdr->val)))
+                 mod_delayed_work(system_wq, &pivariety->x21_timing_work,
+                                  msecs_to_jiffies(15000));
          }
      }
  

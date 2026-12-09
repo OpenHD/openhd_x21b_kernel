@@ -6,8 +6,22 @@
 static unsigned int regs[65536], writes;
 static int fail;
 static unsigned int fail_once_reg;
+static int expect_atomic_ae;
 static int rd(void *c,unsigned short a,unsigned int *v){(void)c;if(fail)return -EIO;*v=regs[a];return 0;}
-static int wr(void *c,unsigned short a,unsigned int v){(void)c;if(fail)return -EIO;if(fail_once_reg==a){fail_once_reg=0;return -EIO;}regs[a]=v;writes++;return 0;}
+static int wr(void *c, unsigned short a, unsigned int v)
+{
+ (void)c;
+ if (expect_atomic_ae && (a == X21_AP1302_AE_CTRL || a == X21_AP1302_PREVIEW_MAX_FPS))
+  assert(regs[X21_AP1302_ATOMIC] == 1);
+ if (fail) return -EIO;
+ if (fail_once_reg == a) {
+  fail_once_reg = 0;
+  return -EIO;
+ }
+ regs[a] = v;
+ writes++;
+ return 0;
+}
 static void delay(void *c,unsigned int ms){(void)c;(void)ms;}
 int main(void){
  struct x21_timing_ops ops={NULL,rd,wr,delay};
@@ -88,6 +102,8 @@ int main(void){
 
   regs[X21_AP1302_EHDR_CTRL] = 0x119;
   regs[X21_AP1302_AE_MAX_SENSOR_GAIN] = 0xffff;
+  regs[X21_AP1302_PREVIEW_MAX_FPS] = 60 << 8;
+  expect_atomic_ae = 1;
   fail_once_reg = X21_AP1302_EHDR_CTRL;
   assert(x21_ae_scene_apply(&ops, &state, 0, 120, 1) == -EIO);
   assert(!state.fixed_rate && regs[X21_AP1302_EHDR_CTRL] == 0x119);
@@ -98,11 +114,19 @@ int main(void){
   assert(!state.fixed_rate && regs[X21_AP1302_EHDR_CTRL] == 0x119);
   assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0xffff);
   assert(regs[0x2026] == 32910 && regs[0x202a] == 8333 && regs[0x5440] == 0x3c08);
+
+  fail_once_reg = X21_AP1302_PREVIEW_MAX_FPS;
+  assert(x21_ae_scene_apply(&ops, &state, 0, 120, 1) == -EIO);
+  assert(!state.fixed_rate && regs[X21_AP1302_EHDR_CTRL] == 0x119);
+  assert(regs[X21_AP1302_AE_CTRL] == 0xa5dc);
+  assert(regs[X21_AP1302_PREVIEW_MAX_FPS] == (60 << 8));
+
   assert(!x21_ae_scene_apply(&ops, &state, 0, 120, 1));
   assert(state.fixed_rate && regs[X21_AP1302_EHDR_CTRL] == 0x109);
   assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0x2000);
   assert(regs[0x2026] == 6000 && regs[0x202a] == 6000 && regs[0x5440] == 0x3c20);
-  assert(regs[0x5002] == 0xa5dc && regs[0x2014] == 2);
+  assert(regs[X21_AP1302_AE_CTRL] == 0xa1cc && regs[0x2014] == 2);
+  assert(regs[X21_AP1302_PREVIEW_MAX_FPS] == (120 << 8));
   assert(!x21_ae_scene_apply(&ops, &state, 11, 120, 1));
   assert(regs[0x2026] == 2000 && regs[0x202a] == 2000);
   assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0x2000);
@@ -121,6 +145,7 @@ int main(void){
   assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0x0600);
   assert(!x21_ae_scene_apply(&ops, &state, 0, 60, 0));
   assert(regs[X21_AP1302_AE_MAX_SENSOR_GAIN] == 0x0600);
+  expect_atomic_ae = 0;
  }
  fail=1;assert(x21_isp_apply(&ops,X21_AE_AUTO,1)==-EIO);
  puts("ISP units, AE/AWB bit preservation, ranges and I2C fault checks passed");return 0;

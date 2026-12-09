@@ -106,6 +106,8 @@ static int x21_isp_apply(const struct x21_timing_ops *ops, unsigned int id, int 
 
 #define X21_AP1302_ATOMIC 0x1184
 #define X21_AP1302_PREVIEW_MODE 0x2014
+#define X21_AP1302_PREVIEW_MAX_FPS 0x2020
+#define X21_AP1302_AE_CTRL 0x5002
 #define X21_AP1302_AE_MAX_SENSOR_GAIN 0x5032
 #define X21_AP1302_EHDR_CTRL 0x71ea
 #define X21_NATIVE_120_MAX_SENSOR_GAIN (32U << 8) /* Q8.8 */
@@ -142,9 +144,11 @@ static int x21_ae_scene_apply(const struct x21_timing_ops *ops,
 {
  static const unsigned short regs[] = {
   0x5454, 0x2024, 0x2026, 0x2028, 0x202a, 0x5440, X21_AP1302_EHDR_CTRL,
-  X21_AP1302_AE_MAX_SENSOR_GAIN,
+  X21_AP1302_AE_MAX_SENSOR_GAIN, X21_AP1302_AE_CTRL, X21_AP1302_PREVIEW_MAX_FPS,
  };
- unsigned int old[8], desired[8], i, j, cap, limit, mode, count = 6;
+ enum { SCENE_REGS = 6, TIMING_REGS = 8, ENABLE_AE = TIMING_REGS, MAX_FPS };
+ unsigned int old[sizeof(regs) / sizeof(regs[0])], desired[sizeof(regs) / sizeof(regs[0])];
+ unsigned int i, j, cap, limit, mode, count = SCENE_REGS;
  int update_format = fixed_rate != state->fixed_rate;
  int ret;
  /* Standard V4L2 scenes NONE=0, BACKLIGHT=1, SPORTS=11. OpenHD's Fly
@@ -153,12 +157,12 @@ static int x21_ae_scene_apply(const struct x21_timing_ops *ops,
      (fixed_rate && fps != 120))
   return -ERANGE;
  if (update_format)
-  count = sizeof(regs) / sizeof(regs[0]);
+  count = fixed_rate ? MAX_FPS + 1 : TIMING_REGS;
  for (i = 0; i < count; i++) {
   ret = ops->read(ops->context, regs[i], &old[i]);
   if (ret) return ret;
  }
- for (i = 0; i < 6; i++)
+ for (i = 0; i < SCENE_REGS; i++)
   desired[i] = state->valid ? state->baseline[i] : old[i];
  desired[0] = (old[0] & ~255U) | (scene == 11 ? 3 : scene == 1 ? 7 : desired[0] & 255U);
  /* When exiting the fast path, restore the original flicker policy. */
@@ -189,6 +193,10 @@ static int x21_ae_scene_apply(const struct x21_timing_ops *ops,
    desired[7] = old[7];
    if (desired[7] > X21_NATIVE_120_MAX_SENSOR_GAIN)
     desired[7] = X21_NATIVE_120_MAX_SENSOR_GAIN;
+   /* Switch to full native AE with the short shutter and linear readout
+    * already staged. Immediate convergence can load the slower readout. */
+   desired[ENABLE_AE] = (old[ENABLE_AE] & ~0x041fU) | 12U;
+   desired[MAX_FPS] = fps << 8;
   }
   ret = ops->write(ops->context, X21_AP1302_ATOMIC, 1); /* Record writes. */
   if (ret) {
@@ -203,7 +211,7 @@ static int x21_ae_scene_apply(const struct x21_timing_ops *ops,
   }
  }
  for (i = 0; i < count; i++) {
-  if (old[i] == desired[i] && (!update_format || i == 0)) continue;
+  if (old[i] == desired[i] && (!update_format || i == 0 || i >= TIMING_REGS)) continue;
   ret = ops->write(ops->context, regs[i], desired[i]);
   if (ret) goto rollback;
  }
@@ -220,7 +228,7 @@ static int x21_ae_scene_apply(const struct x21_timing_ops *ops,
   }
  }
  if (!state->valid)
-  for (i = 0; i < 6; i++)
+  for (i = 0; i < SCENE_REGS; i++)
    state->baseline[i] = old[i];
  state->valid = 1;
  state->fixed_rate = fixed_rate;
