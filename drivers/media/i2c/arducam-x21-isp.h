@@ -63,54 +63,120 @@ static int x21_isp_apply(const struct x21_timing_ops *ops, unsigned int id, int 
  }
 }
 
-/* A scene is a small, reversible live transaction. Preserve the bootdata's
- * ordinary AE limits and all unrelated flicker flags. No AE_CTRL, timing,
- * geometry, PLL or nonvolatile operations belong in a profile change. */
+#define X21_AP1302_ATOMIC 0x1184
+#define X21_AP1302_PREVIEW_MODE 0x2014
+#define X21_AP1302_EHDR_CTRL 0x71ea
+
+/* The released ARDUCAM_OPENHD bootdata supports linear readout in the
+ * existing binned preview mode when eHDR is limited to one exposure. */
+static int x21_native_120_ae_supported(const struct x21_timing_ops *ops)
+{
+ unsigned int value;
+ int ret;
+
+ ret = ops->read(ops->context, 0x004e, &value);
+ if (ret || value != 443)
+  return ret;
+ ret = ops->read(ops->context, 0x0052, &value);
+ if (ret || !(value & 4))
+  return ret;
+ ret = ops->read(ops->context, X21_AP1302_PREVIEW_MODE, &value);
+ return ret ? ret : (value & 15) == 2;
+}
+
+/* Preserve the bootdata's ordinary limits when leaving the fixed-rate mode. */
 struct x21_ae_scene_state {
  unsigned int baseline[6];
+ unsigned int baseline_ehdr;
  int valid;
+ int fixed_rate;
 };
 static int x21_ae_scene_apply(const struct x21_timing_ops *ops,
                             struct x21_ae_scene_state *state,
-                            unsigned int scene, unsigned int fps)
+                            unsigned int scene, unsigned int fps,
+                            int fixed_rate)
 {
- static const unsigned short regs[] = {0x5454,0x2024,0x2026,0x2028,0x202a,0x5440};
- unsigned int old[6], desired[6], i, j, cap, limit;
+ static const unsigned short regs[] = {
+  0x5454, 0x2024, 0x2026, 0x2028, 0x202a, 0x5440, X21_AP1302_EHDR_CTRL,
+ };
+ unsigned int old[7], desired[7], i, j, cap, limit, mode, count = 6;
+ int update_format = fixed_rate != state->fixed_rate;
  int ret;
  /* Standard V4L2 scenes NONE=0, BACKLIGHT=1, SPORTS=11. OpenHD's Fly
   * profile uses BACKLIGHT plus image-based lower-region AE compensation. */
- if ((scene != 0 && scene != 1 && scene != 11) || !fps || fps > 120)
+ if ((scene != 0 && scene != 1 && scene != 11) || !fps || fps > 120 ||
+     (fixed_rate && fps != 120))
   return -ERANGE;
- for (i=0;i<6;i++) {
-  ret=ops->read(ops->context,regs[i],&old[i]);
-  if(ret)return ret;
-  if(!state->valid)state->baseline[i]=old[i];
-  desired[i]=state->baseline[i];
+ if (update_format)
+  count++;
+ for (i = 0; i < count; i++) {
+  ret = ops->read(ops->context, regs[i], &old[i]);
+  if (ret) return ret;
  }
- state->valid=1;
- desired[0]=(old[0]&~255U)|(scene==11?3:scene==1?7:state->baseline[0]&255U);
- desired[5]=(old[5]&~0x18U)|(state->baseline[5]&0x18U);
- if(scene) {
-  limit=scene==11?2000:4000;
-  cap=1000000U/fps;
-  if(cap>limit)cap=limit;
-  desired[1]=desired[3]=0;
-  desired[2]=desired[4]=cap;
-  desired[5]|=0x18;
+ for (i = 0; i < 6; i++)
+  desired[i] = state->valid ? state->baseline[i] : old[i];
+ desired[0] = (old[0] & ~255U) | (scene == 11 ? 3 : scene == 1 ? 7 : desired[0] & 255U);
+ /* When exiting the fast path, restore the original flicker policy. */
+ if (!state->fixed_rate)
+  desired[5] = (old[5] & ~0x18U) | (desired[5] & 0x18U);
+ if (scene || fixed_rate) {
+  limit = scene == 11 ? 2000 : 4000;
+  cap = 1000000U / fps;
+  if (cap > limit) cap = limit;
+  desired[1] = desired[3] = 0;
+  desired[2] = desired[4] = cap;
+  desired[5] |= 0x18;
  }
- if(fps>60)desired[5]&=~7U;
- for(i=0;i<6;i++) {
-  if(old[i]==desired[i])continue;
-  ret=ops->write(ops->context,regs[i],desired[i]);
-  if(ret) {
-   /* Include the failed register: a transport error need not mean the ISP
-    * rejected its data. Best-effort rollback, retain the original error. */
-   for(j=0;j<=i;j++)
-    if(old[j]!=desired[j])ops->write(ops->context,regs[j],old[j]);
+ if (fps > 60)
+  desired[5] &= ~7U;
+ if (fixed_rate)
+  desired[5] = (desired[5] & ~0x3fU) | 0x20; /* Disable flicker shutter quantization. */
+ if (update_format) {
+  ret = ops->read(ops->context, X21_AP1302_PREVIEW_MODE, &mode);
+  if (ret) return ret;
+  /* EHDR_CTRL encodes the minimum in bits 2:0 and maximum in bits 5:3. */
+  desired[6] = fixed_rate ? (old[6] & ~0x3fU) | 9 : state->baseline_ehdr;
+  ret = ops->write(ops->context, X21_AP1302_ATOMIC, 1); /* Record writes. */
+  if (ret) {
+   ops->write(ops->context, X21_AP1302_ATOMIC, 11);
+   return ret;
+  }
+  /* Latch the new eHDR timing through the existing binned preview mode. */
+  ret = ops->write(ops->context, X21_AP1302_PREVIEW_MODE, mode);
+  if (ret) {
+   ops->write(ops->context, X21_AP1302_ATOMIC, 11);
    return ret;
   }
  }
+ for (i = 0; i < count; i++) {
+  if (old[i] == desired[i] && (!update_format || i == 0)) continue;
+  ret = ops->write(ops->context, regs[i], desired[i]);
+  if (ret) goto rollback;
+ }
+ if (update_format) {
+  /* Finish atomically and let the ISP recalculate the sensor readout. */
+  ret = ops->write(ops->context, X21_AP1302_ATOMIC, 11);
+  if (ret) {
+   ops->write(ops->context, X21_AP1302_ATOMIC, 1);
+   goto rollback;
+  }
+  if (fixed_rate)
+   state->baseline_ehdr = old[6];
+ }
+ if (!state->valid)
+  for (i = 0; i < 6; i++)
+   state->baseline[i] = old[i];
+ state->valid = 1;
+ state->fixed_rate = fixed_rate;
  return 0;
+
+rollback:
+ /* Include a failed write because the ISP may have accepted the data. */
+ for (j = 0; j < count && j <= i; j++)
+  if (old[j] != desired[j]) ops->write(ops->context, regs[j], old[j]);
+ if (update_format)
+  ops->write(ops->context, X21_AP1302_ATOMIC, 11);
+ return ret;
 }
 
 /* This module's measured PLL is 24 MHz * 192 / (2 * 2 * 7).

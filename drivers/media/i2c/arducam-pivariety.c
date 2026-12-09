@@ -641,6 +641,30 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
      return -1;
  }
  static struct v4l2_ctrl *get_control(struct pivariety *pivariety, u32 id);
+ static int pivariety_x21_ae_scene(struct pivariety *pivariety, int scene,
+                                  unsigned int fps, bool automatic)
+ {
+     const struct x21_timing_ops ops = {
+         .context = pivariety, .read = pivariety_isp_read,
+         .write = pivariety_isp_write, .delay = pivariety_fw_delay,
+     };
+     const struct arducam_resolution *resolution =
+         &pivariety->supported_formats[pivariety->current_format_idx]
+              .resolution_set[pivariety->current_resolution_idx];
+     int fixed_rate = 0;
+
+     if (automatic && x21_linear_720p120 && pivariety->lanes == 4 &&
+         pivariety->x21_arducam_openhd && fps == 120 &&
+         resolution->width == 1280 && resolution->height == 720 &&
+         (!pivariety->x21_hdr || !pivariety->x21_hdr->val)) {
+         fixed_rate = pivariety->x21_ae_scene.fixed_rate ? 1 :
+                      x21_native_120_ae_supported(&ops);
+         if (fixed_rate < 0)
+             return fixed_rate;
+     }
+     return x21_ae_scene_apply(&ops, &pivariety->x21_ae_scene, scene, fps,
+                               fixed_rate);
+ }
  static int pivariety_x21_auto_fps(struct pivariety *pivariety, unsigned int fps)
  {
      unsigned int flicker;
@@ -668,8 +692,8 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
          if (pivariety->x21_iq[X21_AE_AUTO]->val != V4L2_EXPOSURE_AUTO) return 0;
          ret = __v4l2_ctrl_s_ctrl(pivariety->x21_iq[X21_AE_BIAS], 8);
          if (ret) return ret;
-         return rate ? x21_ae_scene_apply(&ops, &pivariety->x21_ae_scene,
-                                         value, rate->val) : -EINVAL;
+         return rate ? pivariety_x21_ae_scene(pivariety, value, rate->val,
+                                              true) : -EINVAL;
      }
      /* V4L2 exposure_absolute is in 100 us units. ISP takes us. */
      if (index == X21_EXPOSURE_US) value *= 100;
@@ -697,6 +721,11 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
                          pivariety->x21_iq[X21_AE_SCENE]->val);
          }
          if (value == V4L2_EXPOSURE_MANUAL) {
+             if (pivariety->x21_ae_scene.fixed_rate) {
+                 ret = pivariety_x21_ae_scene(pivariety, V4L2_SCENE_MODE_NONE,
+                                             120, false);
+                 if (ret) return ret;
+             }
              ret = pivariety_x21_apply_iq(pivariety, X21_EXPOSURE_US,
                          pivariety->x21_iq[X21_EXPOSURE_US]->val);
              if (ret) return ret;
@@ -891,8 +920,14 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
      }
      if (pivariety->x21_arducam_openhd &&
          pivariety->x21_iq[X21_AE_AUTO]->val == V4L2_EXPOSURE_AUTO) {
+         int ret;
+
          cancel_delayed_work(&pivariety->x21_timing_work);
-         return pivariety_x21_auto_fps(pivariety, fps);
+         ret = pivariety_x21_auto_fps(pivariety, fps);
+         if (ret || !pivariety->streaming)
+             return ret;
+         return pivariety_x21_ae_scene(pivariety,
+                     pivariety->x21_iq[X21_AE_SCENE]->val, fps, true);
      }
      if (x21_linear_720p120 && pivariety->x21_arducam_openhd &&
          pivariety->x21_iq[X21_AE_AUTO]->val != V4L2_EXPOSURE_AUTO &&
@@ -1408,6 +1443,7 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
      if (enable) {
          pivariety->x21_fast_timing_active = false;
          pivariety->x21_ae_scene.valid = 0;
+         pivariety->x21_ae_scene.fixed_rate = 0;
          ret = pm_runtime_get_sync(&client->dev);
          if (ret < 0) {
              pm_runtime_put_noidle(&client->dev);
@@ -1461,6 +1497,10 @@ static struct rkmodule_csi_dphy_param dcphy_param = {
          }
      } else {
          cancel_delayed_work(&pivariety->x21_timing_work);
+         if (pivariety->x21_ae_scene.fixed_rate &&
+             pivariety_x21_ae_scene(pivariety, V4L2_SCENE_MODE_NONE,
+                                    120, false))
+             dev_warn(&client->dev, "Failed to restore the AP1302 AE limits\n");
          pivariety_stop_streaming(pivariety);
          pivariety->x21_fast_timing_active = false;
          pm_runtime_put(&client->dev);
