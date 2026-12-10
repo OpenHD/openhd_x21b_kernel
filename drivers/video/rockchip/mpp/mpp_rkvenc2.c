@@ -1115,7 +1115,8 @@ static void rkvenc2_check_split_task(struct mpp_dev *mpp, struct rkvenc_task *ta
 	u32 reg_enc_pic		= 0;
 	u32 reg_slt_split	= 0;
 
-	if (hw->vepu_type == RKVENC_VEPU_510) {
+	/* VEPU510 and VEPU511 both use ENC_PIC at 0x300 and SLI_SPLIT at 0x360. */
+	if (hw->vepu_type == RKVENC_VEPU_510 || hw->vepu_type == RKVENC_VEPU_511) {
 		reg_enc_pic = RKVENC510_REG_ENC_PIC;
 		reg_slt_split = RKVENC510_REG_SLI_SPLIT;
 	} else {
