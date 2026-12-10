@@ -2072,6 +2072,12 @@ static int rkvenc_show_session_info(struct seq_file *seq, void *offset)
 	return 0;
 }
 
+static int rkvenc_show_vepu511_slice_output(struct seq_file *seq, void *offset)
+{
+	seq_puts(seq, "1\n");
+	return 0;
+}
+
 static int rkvenc_procfs_init(struct mpp_dev *mpp)
 {
 	struct rkvenc_dev *enc = to_rkvenc_dev(mpp);
@@ -2104,6 +2110,9 @@ static int rkvenc_procfs_init(struct mpp_dev *mpp)
 	/* for show session info */
 	proc_create_single_data("sessions-info", 0444,
 				enc->procfs, rkvenc_show_session_info, mpp);
+	if (enc->hw_info->vepu_type == RKVENC_VEPU_511)
+		proc_create_single_data("vepu511_slice_output", 0444, enc->procfs,
+					rkvenc_show_vepu511_slice_output, NULL);
 
 	return 0;
 }
