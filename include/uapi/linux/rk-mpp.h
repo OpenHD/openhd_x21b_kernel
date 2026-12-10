@@ -49,9 +49,16 @@ enum MPP_DEV_COMMAND_TYPE {
 	MPP_CMD_TRANS_FD_TO_IOVA	= MPP_CMD_CONTROL_BASE + 1,
 	MPP_CMD_RELEASE_FD		= MPP_CMD_CONTROL_BASE + 2,
 	MPP_CMD_SEND_CODEC_INFO		= MPP_CMD_CONTROL_BASE + 3,
+	MPP_CMD_SET_ONLINE_LINES	= MPP_CMD_CONTROL_BASE + 4,
 	MPP_CMD_CONTROL_BUTT,
 
 	MPP_CMD_BUTT,
+};
+
+/* Advance the source of a running software-fed encoder task. */
+struct mpp_online_lines {
+	__u32 frame_id;
+	__u32 line_count;
 };
 
 /* define flags for mpp_request */

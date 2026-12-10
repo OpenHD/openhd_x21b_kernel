@@ -8,6 +8,7 @@
  */
 
 #include <asm/cacheflush.h>
+#include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/devfreq.h>
 #include <linux/devfreq_cooling.h>
@@ -49,6 +50,12 @@
 #define RKVENC_MAX_SLICE_FIFO_LEN		256
 #define RKVENC_SCLR_DONE_STA			BIT(2)
 #define RKVENC_WDG				0x38
+#define RKVENC_511_SOURCE_LINES			0x18
+#define RKVENC_511_DVBM_CONFIG			0x60
+#define RKVENC_511_SOFTWARE_SOURCE		GENMASK(26, 24)
+#define RKVENC_511_SOURCE_FRAME			GENMASK(21, 14)
+#define RKVENC_511_SOURCE_COUNT			GENMASK(13, 0)
+#define RKVENC_511_DVBM_ENABLE			BIT(0)
 
 #define to_rkvenc_info(info)		\
 		container_of(info, struct rkvenc_hw_info, hw)
@@ -311,6 +318,10 @@ struct rkvenc2_session_priv {
 struct rkvenc_dev {
 	struct mpp_dev mpp;
 	struct rkvenc_hw_info *hw_info;
+	spinlock_t online_lock;
+	struct mpp_task *online_task;
+	u32 online_source;
+	u32 online_height;
 
 	struct mpp_clk_info aclk_info;
 	struct mpp_clk_info hclk_info;
@@ -1483,6 +1494,48 @@ static void rkvenc2_calc_timeout_thd(struct mpp_dev *mpp)
 	mpp_write(mpp, RKVENC_WDG, timeout_thd);
 }
 
+static void rkvenc_start(struct rkvenc_dev *enc, struct rkvenc_task *task,
+			 u32 start_val)
+{
+	struct mpp_dev *mpp = &enc->mpp;
+	const u32 *source, *config;
+	union rkvenc2_frame_resolution resolution;
+	unsigned long flags;
+
+	if (enc->hw_info->vepu_type == RKVENC_VEPU_511 && !enc->ccu &&
+	    task->reg[RKVENC_CLASS_BASE].valid) {
+		source = rkvenc_get_class_reg(task, RKVENC_511_SOURCE_LINES);
+		config = rkvenc_get_class_reg(task, RKVENC_511_DVBM_CONFIG);
+		if ((*config & RKVENC_511_DVBM_ENABLE) &&
+		    (*source & RKVENC_511_SOFTWARE_SOURCE) == RKVENC_511_SOFTWARE_SOURCE) {
+			resolution.val = mpp_read(mpp, enc->hw_info->enc_rsl);
+			spin_lock_irqsave(&enc->online_lock, flags);
+			enc->online_height = ALIGN((resolution.pic_hd8 + 1) * 8, 32);
+			enc->online_source = *source;
+			enc->online_task = &task->mpp_task;
+			mpp_write(mpp, enc->hw_info->enc_start_base, start_val);
+			spin_unlock_irqrestore(&enc->online_lock, flags);
+			return;
+		}
+	}
+
+	mpp_write(mpp, enc->hw_info->enc_start_base, start_val);
+}
+
+static void rkvenc_close_online_source(struct rkvenc_dev *enc,
+				       struct mpp_task *task)
+{
+	unsigned long flags;
+
+	if (enc->hw_info->vepu_type != RKVENC_VEPU_511)
+		return;
+
+	spin_lock_irqsave(&enc->online_lock, flags);
+	if (!task || enc->online_task == task)
+		enc->online_task = NULL;
+	spin_unlock_irqrestore(&enc->online_lock, flags);
+}
+
 static int rkvenc_run(struct mpp_dev *mpp, struct mpp_task *mpp_task)
 {
 	u32 i, j;
@@ -1575,7 +1628,7 @@ static int rkvenc_run(struct mpp_dev *mpp, struct mpp_task *mpp_task)
 
 	/* Flush the register before the start the device */
 	wmb();
-	mpp_write(mpp, enc->hw_info->enc_start_base, start_val);
+	rkvenc_start(enc, task, start_val);
 
 	mpp_task_run_end(mpp_task, timing_en);
 
@@ -1850,6 +1903,7 @@ static int rkvenc_finish(struct mpp_dev *mpp, struct mpp_task *mpp_task)
 	struct rkvenc_task *task = to_rkvenc_task(mpp_task);
 
 	mpp_debug_enter();
+	rkvenc_close_online_source(to_rkvenc_dev(mpp), mpp_task);
 
 	for (i = 0; i < task->r_req_cnt; i++) {
 		int ret;
@@ -1923,9 +1977,50 @@ static int rkvenc_free_task(struct mpp_session *session,
 	return 0;
 }
 
+static int rkvenc_set_online_lines(struct mpp_session *session,
+				   const struct mpp_request *req)
+{
+	struct rkvenc_dev *enc = to_rkvenc_dev(session->mpp);
+	struct mpp_online_lines update;
+	struct mpp_task *task;
+	unsigned long flags;
+	int ret = -EAGAIN;
+
+	if (enc->hw_info->vepu_type != RKVENC_VEPU_511 || enc->ccu)
+		return -EOPNOTSUPP;
+	if (req->size != sizeof(update))
+		return -EINVAL;
+	if (copy_from_user(&update, req->data, sizeof(update)))
+		return -EFAULT;
+	if (update.frame_id > FIELD_MAX(RKVENC_511_SOURCE_FRAME))
+		return -EINVAL;
+
+	spin_lock_irqsave(&enc->online_lock, flags);
+	task = enc->online_task;
+	if (!task || task->session != session ||
+	    test_bit(TASK_STATE_HANDLE, &task->state) ||
+	    FIELD_GET(RKVENC_511_SOURCE_FRAME, enc->online_source) != update.frame_id)
+		goto out;
+	if (update.line_count > enc->online_height ||
+	    update.line_count < FIELD_GET(RKVENC_511_SOURCE_COUNT, enc->online_source)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	enc->online_source &= ~RKVENC_511_SOURCE_COUNT;
+	enc->online_source |= FIELD_PREP(RKVENC_511_SOURCE_COUNT, update.line_count);
+	mpp_write(&enc->mpp, RKVENC_511_SOURCE_LINES, enc->online_source);
+	ret = 0;
+out:
+	spin_unlock_irqrestore(&enc->online_lock, flags);
+	return ret;
+}
+
 static int rkvenc_control(struct mpp_session *session, struct mpp_request *req)
 {
 	switch (req->cmd) {
+	case MPP_CMD_SET_ONLINE_LINES:
+		return rkvenc_set_online_lines(session, req);
 	case MPP_CMD_SEND_CODEC_INFO: {
 		int i;
 		int cnt;
@@ -2367,6 +2462,7 @@ static int rkvenc_init(struct mpp_dev *mpp)
 	struct rkvenc_dev *enc = to_rkvenc_dev(mpp);
 	int ret = 0;
 
+	spin_lock_init(&enc->online_lock);
 	mpp->grf_info = &mpp->srv->grf_infos[MPP_DRIVER_RKVENC];
 
 	/* Get clock info from dtsi */
@@ -2451,6 +2547,7 @@ static int rkvenc_reset(struct mpp_dev *mpp)
 	struct rkvenc_ccu *ccu = enc->ccu;
 
 	mpp_debug_enter();
+	rkvenc_close_online_source(enc, NULL);
 
 #ifdef CONFIG_PM_DEVFREQ
 	if (enc->devfreq)
