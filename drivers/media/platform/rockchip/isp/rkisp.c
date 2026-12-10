@@ -125,6 +125,7 @@ static int mbus_pixelcode_to_mipi_dt(u32 pixelcode)
 	case MEDIA_BUS_FMT_YUYV8_2X8:
 	case MEDIA_BUS_FMT_YVYU8_2X8:
 	case MEDIA_BUS_FMT_UYVY8_2X8:
+	case MEDIA_BUS_FMT_UYVY8_1X16:
 	case MEDIA_BUS_FMT_VYUY8_2X8:
 		mipi_dt = CIF_CSI2_DT_YUV422_8b;
 		break;
@@ -453,6 +454,7 @@ u32 rkisp_mbus_pixelcode_to_v4l2(u32 pixelcode)
 
 	switch (pixelcode) {
 	case MEDIA_BUS_FMT_UYVY8_2X8:
+	case MEDIA_BUS_FMT_UYVY8_1X16:
 		pixelformat = V4L2_PIX_FMT_UYVY;
 		break;
 	case MEDIA_BUS_FMT_VYUY8_2X8:
@@ -2703,6 +2705,14 @@ static const struct ispsd_in_fmt rkisp_isp_input_formats[] = {
 		.mipi_dt	= CIF_CSI2_DT_YUV422_8b,
 		.yuv_seq	= CIF_ISP_ACQ_PROP_CBYCRY,
 		.bus_width	= 8,
+	}, {
+		/* Packed CSI-2 YUV422, as reported by AP1302 via CIF. */
+		.name		= "UYVY8_1X16",
+		.mbus_code	= MEDIA_BUS_FMT_UYVY8_1X16,
+		.fmt_type	= FMT_YUV,
+		.mipi_dt	= CIF_CSI2_DT_YUV422_8b,
+		.yuv_seq	= CIF_ISP_ACQ_PROP_CBYCRY,
+		.bus_width	= 16,
 	}, {
 		.name		= "VYUY8_2X8",
 		.mbus_code	= MEDIA_BUS_FMT_VYUY8_2X8,
