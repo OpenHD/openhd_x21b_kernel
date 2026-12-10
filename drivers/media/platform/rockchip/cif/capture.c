@@ -5509,6 +5509,12 @@ static int rkcif_csi_stream_start(struct rkcif_stream *stream, unsigned int mode
 	u32 ret = 0;
 	int i;
 
+	if (!stream->cif_fmt_out) {
+		v4l2_err(&dev->v4l2_dev, "stream[%d] output format is unset\n",
+			 stream->id);
+		return -EINVAL;
+	}
+
 	if (stream->state < RKCIF_STATE_STREAMING) {
 		if (!dev->is_thunderboot)
 			stream->frame_idx = 0;
@@ -13289,6 +13295,22 @@ u32 rkcif_mbus_pixelcode_to_v4l2(u32 pixelcode)
 	u32 pixelformat;
 
 	switch (pixelcode) {
+	case MEDIA_BUS_FMT_UYVY8_1X16:
+	case MEDIA_BUS_FMT_UYVY8_2X8:
+		pixelformat = V4L2_PIX_FMT_UYVY;
+		break;
+	case MEDIA_BUS_FMT_VYUY8_1X16:
+	case MEDIA_BUS_FMT_VYUY8_2X8:
+		pixelformat = V4L2_PIX_FMT_VYUY;
+		break;
+	case MEDIA_BUS_FMT_YUYV8_1X16:
+	case MEDIA_BUS_FMT_YUYV8_2X8:
+		pixelformat = V4L2_PIX_FMT_YUYV;
+		break;
+	case MEDIA_BUS_FMT_YVYU8_1X16:
+	case MEDIA_BUS_FMT_YVYU8_2X8:
+		pixelformat = V4L2_PIX_FMT_YVYU;
+		break;
 	case MEDIA_BUS_FMT_Y8_1X8:
 		pixelformat = V4L2_PIX_FMT_GREY;
 		break;
